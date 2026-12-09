@@ -275,22 +275,11 @@
       padding: 28px 24px;
       text-align: center;
     }
-    .auth-icon { font-size: 40px; margin-bottom: 6px; }
-    .auth-card h2 { margin: 0 0 6px; font-size: 19px; }
-    .auth-desc { margin: 0 0 18px; font-size: 12.5px; color: var(--muted); line-height: 1.6; }
-    .auth-shell { overflow: auto; }
-    .auth-qr { display: block; width: 156px; height: 156px; margin: 0 auto 10px; padding: 6px;
-      border: 1px solid var(--line); border-radius: 12px; background: #fff; object-fit: contain; }
-    .auth-code-panel { padding: 14px 8px; margin: 12px 0; border-radius: 12px; background: #eef3fd; }
-    .auth-code { margin: 0; color: var(--brand-dark); font: 700 38px/1.2 ui-monospace, monospace; letter-spacing: .06em; }
-    .auth-time { margin: 5px 0 0; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
-    .auth-actions { display: flex; gap: 8px; }
-    .auth-status { margin: 0 0 14px; color: var(--muted); font-size: 13px; line-height: 1.5; }
-    .auth-closed { margin: 0 0 16px; padding: 14px; border-radius: 12px; background: #f3f6fc; }
-    .auth-closed p { margin: 5px 0 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
+    .auth-card h2 { margin: 0 0 8px; font-size: 19px; }
+    .auth-status { margin: 0 0 18px; color: var(--muted); font-size: 13px; line-height: 1.6; }
     .auth-btn {
-      flex: 1; min-height: 44px;
-      border: 1px solid transparent; border-radius: 11px;
+      display: inline-grid; place-items: center; min-height: 44px; padding: 0 14px;
+      text-decoration: none; border: 1px solid transparent; border-radius: 11px;
       background: var(--brand); color: #fff;
       font: inherit; font-size: 14px; font-weight: 650;
       cursor: pointer;
@@ -417,26 +406,9 @@
 <!-- 登录门禁：会话滑动续期，一年内打开过一次就不用再登录 -->
 <section class="auth-shell" id="authShell" hidden>
   <div class="auth-card">
-    <div class="auth-icon">📦</div>
     <h2>登录应用商店</h2>
-    <p class="auth-desc">使用「瞎搞搞的工具箱」公众号登录</p>
-    <div id="wechatOpen" hidden>
-      <img class="auth-qr" src="wechat-mp-qr.jpg" width="156" height="156" alt="瞎搞搞的工具箱公众号二维码">
-      <p class="auth-desc">微信扫码关注公众号，回复下方 6 位数字</p>
-      <div class="auth-code-panel">
-        <p class="auth-code" id="wechatCode"></p>
-        <p class="auth-time" id="wechatTime"></p>
-      </div>
-    </div>
-    <div class="auth-closed" id="wechatClosed" hidden>
-      <strong>暂未开放</strong>
-      <p>管理员开启后，刷新状态即可登录。</p>
-    </div>
-    <p class="auth-status" id="wechatStatus" role="status"></p>
-    <div class="auth-actions">
-      <button class="auth-btn" id="wechatCopy" type="button" hidden>复制验证码</button>
-      <button class="auth-btn" id="wechatRefresh" type="button">刷新状态</button>
-    </div>
+    <p class="auth-status" id="authStatus" role="status"></p>
+    <a class="auth-btn" id="authStart" href="/store/auth/wechat/start">前往微信登录</a>
   </div>
 </section>
 
@@ -1281,149 +1253,40 @@
   // ===== 登录门禁 =====
   // 会话由服务端滑动续期：只要一年内打开过一次就不需要重新登录
   async function checkSession() {
+    const current = new URL(location.href);
+    const authError = current.searchParams.get('auth_error');
+    current.searchParams.delete('auth_error');
+    const start = '/store/auth/wechat/start?' + new URLSearchParams({
+      return_to: current.pathname + current.search + current.hash
+    });
     try {
       const response = await fetch('/store/auth/session', { cache: 'no-store' });
       if (response.ok) { showApp(); return; }
-    } catch (error) { /* 网络异常时先展示登录门 */ }
-    showLogin();
+      if (response.status === 401 && authError === null) {
+        location.replace(start);
+        return;
+      }
+    } catch { /* Allow a manual retry when the session check fails. */ }
+    const errors = new Map([
+      ['state', '登录请求已失效，请重新登录。'],
+      ['ticket', '登录凭证已失效，请重新登录。'],
+      ['blocked', '当前账号已被限制登录。'],
+      ['unavailable', '微信登录暂时不可用，请稍后重试。']
+    ]);
+    $('#authStart').href = start;
+    $('#authStatus').textContent = errors.get(authError) || '请使用微信公众号登录应用商店。';
+    $('#authShell').hidden = false;
+    $('#appPage').hidden = true;
   }
 
   function showApp() {
-    challenge = null;
-    clearTimeout(wechatTimer);
     $('#authShell').hidden = true;
     $('#appPage').hidden = false;
-    if (state.booted) return; // 已加载过目录时不再重复请求
+    if (state.booted) return;
     state.booted = true;
     renderTabs();
     loadPath(CATEGORIES[0], CATEGORIES[0].path);
   }
-
-  const wechatPath = '/store/auth/wechat/';
-  let challenge;
-  let wechatTimer;
-  let wechatBusy = false;
-  let wechatPolling = false;
-
-  async function wechatRequest(path, body) {
-    const options = { cache: 'no-store' };
-    if (body !== undefined) {
-      options.method = 'POST';
-      options.headers = { 'Content-Type': 'application/json' };
-      options.body = JSON.stringify(body);
-    }
-    const response = await fetch(wechatPath + path, options);
-    return { ok: response.ok, data: await response.json() };
-  }
-
-  function showLogin() {
-    $('#authShell').hidden = false;
-    $('#appPage').hidden = true;
-    void newWechatCode();
-  }
-
-  function showWechatClosed() {
-    challenge = null;
-    $('#wechatCode').textContent = '';
-    $('#wechatOpen').hidden = $('#wechatCopy').hidden = true;
-    $('#wechatClosed').hidden = false;
-    $('#wechatRefresh').textContent = '刷新状态';
-    $('#wechatStatus').textContent = '';
-  }
-
-  function expireWechatCode(message = '验证码已失效，请换一个码。') {
-    challenge = null;
-    $('#wechatCode').textContent = '··· ···';
-    $('#wechatTime').textContent = '';
-    $('#wechatCopy').disabled = true;
-    $('#wechatStatus').textContent = message;
-  }
-
-  function updateWechatTime() {
-    if (!challenge || wechatBusy) return;
-    const seconds = Math.ceil((Date.parse(challenge.expiresAt) - Date.now()) / 1000);
-    if (seconds <= 0) return expireWechatCode();
-    const minutes = String(Math.floor(seconds / 60)).padStart(2, '0');
-    $('#wechatTime').textContent = minutes + ':' + String(seconds % 60).padStart(2, '0') + ' 后过期';
-  }
-
-  async function pollWechat() {
-    const current = challenge;
-    if (!current || document.hidden || wechatBusy || wechatPolling) return;
-    wechatPolling = true;
-    try {
-      const result = await wechatRequest('status?id=' + encodeURIComponent(current.challengeId));
-      if (challenge !== current) return;
-      if (result.data.open === false || result.data.status === 'closed') return showWechatClosed();
-      if (result.data.status === 'expired') return expireWechatCode();
-      if (!result.ok) throw new Error('poll failed');
-      if (result.data.status !== 'confirmed') {
-        $('#wechatStatus').textContent = '等待公众号回复…';
-        return;
-      }
-      wechatBusy = $('#wechatRefresh').disabled = $('#wechatCopy').disabled = true;
-      $('#wechatStatus').textContent = '已收到确认，正在登录…';
-      const exchange = await wechatRequest('exchange', { challengeId: current.challengeId });
-      if (exchange.ok) return showApp();
-      if (exchange.data.open === false) return showWechatClosed();
-      expireWechatCode(exchange.data.error === 'blocked' ? '当前账号已被限制登录' : undefined);
-    } catch {
-      if (wechatBusy) expireWechatCode('登录未完成，请换一个码。');
-      else if (challenge === current) $('#wechatStatus').textContent = '连接暂时中断，正在重试…';
-    } finally {
-      if (wechatBusy && challenge === null) wechatBusy = $('#wechatRefresh').disabled = false;
-      wechatPolling = false;
-      if (challenge && !document.hidden) wechatTimer = setTimeout(pollWechat, 2000);
-    }
-  }
-
-  async function newWechatCode() {
-    if (wechatBusy) return;
-    wechatBusy = $('#wechatRefresh').disabled = $('#wechatCopy').disabled = true;
-    challenge = null;
-    clearTimeout(wechatTimer);
-    $('#wechatOpen').hidden = $('#wechatCopy').hidden = $('#wechatClosed').hidden = true;
-    $('#wechatRefresh').textContent = '刷新状态';
-    $('#wechatStatus').textContent = '正在获取微信登录状态…';
-    try {
-      const result = await wechatRequest('challenge', {});
-      if (result.data.open === false) return showWechatClosed();
-      if (!result.ok) {
-        $('#wechatStatus').textContent = result.data.error === 'rate_limited'
-          ? '请求过于频繁，请稍后刷新。' : '暂时无法获取验证码，请刷新状态。';
-        return;
-      }
-      challenge = result.data;
-      $('#wechatOpen').hidden = $('#wechatCopy').hidden = $('#wechatCopy').disabled = false;
-      $('#wechatCode').textContent = challenge.code.slice(0, 3) + ' ' + challenge.code.slice(3);
-      $('#wechatCopy').textContent = '复制验证码';
-      $('#wechatRefresh').textContent = '换一个码';
-      $('#wechatStatus').textContent = '等待公众号回复…';
-    } catch {
-      $('#wechatStatus').textContent = '网络连接中断，请刷新状态。';
-    } finally {
-      wechatBusy = $('#wechatRefresh').disabled = false;
-      updateWechatTime();
-      void pollWechat();
-    }
-  }
-
-  $('#wechatRefresh').addEventListener('click', newWechatCode);
-  $('#wechatCopy').addEventListener('click', async () => {
-    const current = challenge;
-    if (!current) return;
-    try {
-      await navigator.clipboard.writeText(current.code);
-      if (challenge === current) $('#wechatCopy').textContent = '已复制';
-    } catch {
-      if (challenge === current) $('#wechatStatus').textContent = '请手动复制验证码';
-    }
-  });
-  document.addEventListener('visibilitychange', () => {
-    clearTimeout(wechatTimer);
-    if (!document.hidden) { updateWechatTime(); void pollWechat(); }
-  });
-  setInterval(updateWechatTime, 1000);
 
   // ===== 启动 =====
   $('#ghUser').value = state.ghUser;

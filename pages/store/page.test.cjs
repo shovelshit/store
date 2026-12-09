@@ -7,9 +7,11 @@ const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
 
 test("页面带登录门禁，会话由服务端滑动续期", () => {
   assert.match(html, /id="authShell"/);
-  assert.match(html, /id="wechatOpen"/);
-  assert.match(html, /id="wechatClosed"/);
-  assert.match(html, /暂未开放/);
+  assert.match(html, /id="authStart"/);
+  assert.match(html, /authError === null/);
+  assert.match(html, /response.status === 401/);
+  assert.match(html, /location.replace\(start\)/);
+  assert.doesNotMatch(html, /wechat-mp-qr|pollWechat/);
   assert.doesNotMatch(html, /id="authKey"|id="authForm"/);
   assert.match(html, /function checkSession\(\)/);
   assert.match(html, /\/store\/auth\/session/);
