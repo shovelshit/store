@@ -7,7 +7,10 @@ const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
 
 test("页面带登录门禁，会话由服务端滑动续期", () => {
   assert.match(html, /id="authShell"/);
-  assert.match(html, /id="authForm"/);
+  assert.match(html, /id="wechatOpen"/);
+  assert.match(html, /id="wechatClosed"/);
+  assert.match(html, /暂未开放/);
+  assert.doesNotMatch(html, /id="authKey"|id="authForm"/);
   assert.match(html, /function checkSession\(\)/);
   assert.match(html, /\/store\/auth\/session/);
   assert.doesNotMatch(html, /auth\.js/); // 无外部登录脚本
