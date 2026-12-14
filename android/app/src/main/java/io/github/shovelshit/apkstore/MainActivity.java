@@ -234,11 +234,7 @@ public class MainActivity extends Activity {
                 }
             }
             DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
-            Uri target = Uri.parse(url);
-            Uri home = Uri.parse(HOME_URL);
-            if (home.getHost().equalsIgnoreCase(target.getHost())
-                    && home.getScheme().equalsIgnoreCase(target.getScheme())
-                    && home.getPort() == target.getPort()) {
+            if (DownloadPolicy.storeCookieTarget(url)) {
                 String cookie = CookieManager.getInstance().getCookie(url);
                 if (cookie != null && !cookie.isEmpty()) request.addRequestHeader("Cookie", cookie);
             }

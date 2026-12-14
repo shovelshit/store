@@ -10,6 +10,12 @@ public final class DownloadPolicyTest {
     }
 
     public static void main(String[] args) {
+        for (String url : new String[]{"https://store.ltools.asia/store/file?url=synthetic", "https://store.ltools.asia/file?url=synthetic", "https://ltools.asia/store/file?url=synthetic", "https://ltools.asia/store/api/github/asset?id=1"}) {
+            check(DownloadPolicy.storeCookieTarget(url), "protected download needs Cookie: " + url);
+        }
+        for (String url : new String[]{"http://store.ltools.asia/file", "https://store.ltools.asia.evil.example/file", "https://evil.example/file", "https://ltools.asia/file", "https://store.ltools.asia:8443/file", "https://user@store.ltools.asia/file", "https://store.ltools.asia/android/update.json", "https://github.com/sample/repo/releases/download/v1/app.apk"}) {
+            check(!DownloadPolicy.storeCookieTarget(url), "public or untrusted download must not receive Cookie: " + url);
+        }
         String asset = "https://store.ltools.asia/store/api/github/asset?account=shovelshit&repo=shovelshit%2Fmy-knowledge-base&id=690802170";
         equal("release-manifest.json", DownloadPolicy.fileName(asset,
                 "attachment; filename*=UTF-8''release-manifest.json", "application/json"));

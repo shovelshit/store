@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
-const start = html.indexOf('  function triggerDownload(url) {');
+const start = html.indexOf('  async function triggerDownload(url) {');
 const end = html.indexOf('  async function openViewer(', start);
 assert.ok(start > 0 && end > start);
 
@@ -15,7 +15,7 @@ test('private attachment click requests exact same-origin URL without claiming t
   const url = '/store/api/github/asset?account=shovelshit&repo=shovelshit%2Fmy-knowledge-base&id=690802170';
   const document = { createElement() { const link = { click() { links.push({ href: this.href, download: this.download }); }, remove() {} }; return link; },
     body: { appendChild() {} } };
-  const scope = { document, toast: (value) => messages.push(value), resolveUrl: async () => url };
+  const scope = { URL, location: { href:'https://store.ltools.asia/', origin:'https://store.ltools.asia' }, fetch:async()=>({ok:true}), checkProtectedResponse:async r=>r, document, toast: (value) => messages.push(value), resolveUrl: async () => url };
   vm.runInNewContext(`${html.slice(start, end)}\nthis.downloadFile = downloadFile;`, scope);
   await scope.downloadFile('release-manifest.json', null);
   assert.deepEqual(links, [{ href: url, download: '' }]);
@@ -34,7 +34,7 @@ test('GitHub asset action dispatches the real anchor and identifies direct deliv
   };
   const clickStart = html.indexOf("  document.addEventListener('click',");
   const clickEnd = html.indexOf("  document.addEventListener('keydown',", clickStart);
-  const scope = { document, toast: (value) => messages.push(value), deliveryUrl() { throw new Error('private route must stay same-origin'); } };
+  const scope = { URL, location: { href:'https://store.ltools.asia/', origin:'https://store.ltools.asia' }, fetch:async()=>({ok:true}), checkProtectedResponse:async r=>r, document, toast: (value) => messages.push(value), deliveryUrl() { throw new Error('private route must stay same-origin'); } };
   vm.runInNewContext(`${html.slice(start, end)}\n${html.slice(clickStart, clickEnd)}`, scope);
   await document.clickHandler({ target: { closest(selector) { return selector === '[data-gh-url]' ? button : null; } }, stopPropagation() {} });
   assert.deepEqual(links, [url]);

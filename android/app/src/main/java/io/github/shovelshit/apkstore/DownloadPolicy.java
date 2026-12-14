@@ -15,6 +15,24 @@ final class DownloadPolicy {
 
     private DownloadPolicy() {}
 
+    // Only protected Store download routes may receive browser credentials.
+    // Public update / GitHub delivery origins remain cookie-free.
+    static boolean storeCookieTarget(String url) {
+        try {
+            URI target = new URI(url);
+            if (!"https".equalsIgnoreCase(target.getScheme()) || target.getUserInfo() != null
+                    || (target.getPort() != -1 && target.getPort() != 443)) return false;
+            String host = target.getHost();
+            String path = target.getRawPath();
+            if ("store.ltools.asia".equalsIgnoreCase(host)) {
+                return "/store/file".equals(path) || "/file".equals(path)
+                        || "/store/api/github/asset".equals(path) || "/api/github/asset".equals(path);
+            }
+            return "ltools.asia".equalsIgnoreCase(host)
+                    && ("/store/file".equals(path) || "/store/api/github/asset".equals(path));
+        } catch (Exception ignored) { return false; }
+    }
+
     static String fileName(String url, String disposition, String mime) {
         String candidate = null;
         if (disposition != null) {

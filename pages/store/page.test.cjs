@@ -54,9 +54,9 @@ test("所有 APK 共用一个内置图标", () => {
   assert.doesNotMatch(html, /state\.icons/);
 });
 
-test("下载与预览直连上游，不再走 Worker 文件代理", () => {
+test("下载与预览走受保护 Worker 文件代理", () => {
   assert.match(html, /function directUrl\(url\)/);
-  assert.doesNotMatch(html, /\/store\/file/);
+  assert.match(html, /\/store\/file/);
   assert.doesNotMatch(html, /safeUrl/);
   assert.match(html, /directUrl\(detail\.raw_url\)/);
 });

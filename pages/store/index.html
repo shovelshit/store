@@ -553,14 +553,57 @@
   function isApkFile(name) { return /\.apk$/i.test(String(name || '')); }
   function isImageFile(name) { return IMAGE_EXT.test(String(name || '')); }
 
-  // 下载/预览都直连上游，不走 Worker 文件代理（相对地址按当前页面解析）
+  // Business previews/downloads always use the authenticated same-origin proxy.
   function directUrl(url) {
+    if (!url) return '';
     try {
       const target = new URL(url, location.href);
-      return /^https?:$/.test(target.protocol) ? target.href : '';
-    } catch (error) {
-      return '';
+      if (target.origin === location.origin && target.pathname === '/store/file') return target.href;
+      if (!/^https?:$/.test(target.protocol) || target.hostname !== 'appstore.cnmlynk.org'
+          || target.username || target.password || target.port) return '';
+      return location.origin + '/store/file?' + new URLSearchParams({ url: target.href });
+    } catch { return ''; }
+  }
+
+  let authRecovering = false;
+  function loginTarget() {
+    const current = new URL(location.href);
+    current.searchParams.delete('auth_error');
+    return '/store/auth/wechat/start?' + new URLSearchParams({ return_to: current.pathname + current.search + current.hash });
+  }
+
+  function recoverSession() {
+    if (authRecovering) return;
+    authRecovering = true;
+    state.items = []; state.ghAccounts = []; state.ghRepos = []; state.ghReleaseCache = {}; state.booted = false;
+    state.requestId++; state.ghRequestId++; state.ghDialogRequestId++;
+    state.ghLoaded = false;
+    closeGithubDialog();
+    closeViewer();
+    $('#list').innerHTML = '';
+    $('#ghToken').value = '';
+    $('#authShell').hidden = false;
+    $('#appPage').hidden = true;
+    const start = loginTarget();
+    $('#authStart').href = start;
+    $('#authStatus').textContent = '登录已失效，请重新微信登录。';
+    // Keep a cross-navigation cooldown; failed callbacks and missing Cookie persistence
+    // must leave a manual login action instead of repeatedly navigating to WeChat.
+    let automatic = false;
+    try {
+      const last = Number(sessionStorage.getItem('store:reauth-at') || 0);
+      if (Date.now() - last > 60000) { sessionStorage.setItem('store:reauth-at', String(Date.now())); automatic = true; }
+    } catch { /* Storage unavailable: manual login remains available. */ }
+    if (automatic && !new URL(location.href).searchParams.has('auth_error')) location.replace(start);
+  }
+
+  async function checkProtectedResponse(response) {
+    if (response.status === 401) {
+      const data = await response.clone().json().catch(() => ({}));
+      if (data.code === 'UNAUTHORIZED') { recoverSession(); throw new Error('登录已失效，请重新登录'); }
     }
+    if (authRecovering) throw new Error('正在重新登录');
+    return response;
   }
 
   function displayName(name) {
@@ -605,7 +648,7 @@
       body: JSON.stringify(params),
     };
     if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) options.signal = AbortSignal.timeout(10000);
-    const response = await fetch(`${API_BASE}${pathname}`, options);
+    const response = await checkProtectedResponse(await fetch(`${API_BASE}${pathname}`, { ...options, credentials: 'same-origin' }));
     if (!response.ok) {
       const error = new Error(`HTTP ${response.status}`);
       error.status = response.status;
@@ -801,7 +844,7 @@
   }
 
   async function githubApi(path, options) {
-    const response = await fetch(`/store/api/github/${path}`, options);
+    const response = await checkProtectedResponse(await fetch(`/store/api/github/${path}`, { ...options, credentials: 'same-origin' }));
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
     return body;
@@ -1081,7 +1124,12 @@
     return url;
   }
 
-  function triggerDownload(url) {
+  async function triggerDownload(url) {
+    const target = new URL(url, location.href);
+    if (target.origin === location.origin) {
+      const response = await checkProtectedResponse(await fetch('/store/auth/session', { cache: 'no-store', credentials: 'same-origin' }));
+      if (!response.ok) throw new Error('无法验证登录状态，请重试');
+    }
     const link = document.createElement('a');
     link.href = url;
     link.rel = 'noopener';
@@ -1098,7 +1146,7 @@
       button.disabled = true;
     }
     try {
-      triggerDownload(await resolveUrl(path));
+      await triggerDownload(await resolveUrl(path));
       toast('已提交下载请求，请在下载管理中查看状态');
     } catch (error) {
       toast(`下载失败：${error.message}`);
@@ -1121,7 +1169,8 @@
       const url = await resolveUrl(path);
       image.src = url;
       image.dataset.url = url;
-      $('#viewerDownload').onclick = () => { triggerDownload(url); };
+      $('#viewerDownload').onclick = () => { triggerDownload(url).catch(error => toast(error.message)); };
+      image.onerror = () => { fetch('/store/auth/session', { cache: 'no-store', credentials: 'same-origin' }).then(checkProtectedResponse).catch(() => {}); };
       if (button) {
         button.dataset.label = button.innerHTML;
         button.innerHTML = '<span class="spinner" style="border-color:rgba(15,23,42,.2);border-top-color:#0f172a"></span>';
@@ -1173,8 +1222,10 @@
       event.stopPropagation();
       const original = ghDownload.dataset.ghUrl;
       const finalUrl = original.startsWith('/store/api/github/asset?') ? original : deliveryUrl(original);
-      triggerDownload(finalUrl);
-      toast(finalUrl === original ? '已提交下载请求（直连），请查看下载状态' : '已提交下载请求（加速），请查看下载状态');
+      try {
+        await triggerDownload(finalUrl);
+        toast(finalUrl === original ? '已提交下载请求（直连），请查看下载状态' : '已提交下载请求（加速），请查看下载状态');
+      } catch (error) { toast(error.message); }
       return;
     }
 
@@ -1261,9 +1312,9 @@
     });
     try {
       const response = await fetch('/store/auth/session', { cache: 'no-store' });
-      if (response.ok) { showApp(); return; }
+      if (response.ok) { if (!authRecovering) showApp(); return; }
       if (response.status === 401 && authError === null) {
-        location.replace(start);
+        recoverSession();
         return;
       }
     } catch { /* Allow a manual retry when the session check fails. */ }
@@ -1271,6 +1322,7 @@
       ['state', '登录请求已失效，请重新登录。'],
       ['ticket', '登录凭证已失效，请重新登录。'],
       ['blocked', '当前账号已被限制登录。'],
+      ['revoked', '登录请求已因账号状态变化失效，请重新登录。'],
       ['unavailable', '微信登录暂时不可用，请稍后重试。']
     ]);
     $('#authStart').href = start;
