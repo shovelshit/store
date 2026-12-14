@@ -1246,7 +1246,12 @@
       const data = await response.json();
       assertIdentity(epoch);
       const delivery = new URL(data.url);
-      if (delivery.protocol !== 'https:' || delivery.hostname !== 'release-assets.githubusercontent.com' || delivery.username || delivery.password) throw new Error('下载地址无效');
+      const scoped = delivery.origin === location.origin && delivery.pathname === '/store/api/github/asset'
+        && /^[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+$/.test(delivery.searchParams.get('delivery') || '')
+        && ['account','repo','id'].every(key => delivery.searchParams.get(key) === target.searchParams.get(key))
+        && [...delivery.searchParams.keys()].sort().join(',') === 'account,delivery,id,repo';
+      const signed = delivery.protocol === 'https:' && delivery.hostname === 'release-assets.githubusercontent.com' && !delivery.port;
+      if ((!scoped && !signed) || delivery.username || delivery.password || delivery.hash) throw new Error('下载地址无效');
       url = delivery.href;
     }
     if (target.origin === location.origin && target.pathname === '/store/file') {
@@ -1257,6 +1262,7 @@
     const link = document.createElement('a');
     link.href = url;
     link.rel = 'noopener';
+    link.referrerPolicy = 'no-referrer';
     link.download = '';
     document.body.appendChild(link);
     link.click();

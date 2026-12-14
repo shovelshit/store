@@ -17,6 +17,17 @@ public final class DownloadPolicyTest {
             check(!DownloadPolicy.storeCookieTarget(url), "public or untrusted download must not receive Cookie: " + url);
         }
         String asset = "https://store.ltools.asia/store/api/github/asset?account=shovelshit&repo=shovelshit%2Fmy-knowledge-base&id=690802170";
+        // Short-lived delivery stays on the existing protected asset path, so
+        // old DownloadManager clients attach Cookie without a new header bridge.
+        for (String origin : new String[]{"https://store.ltools.asia", "https://ltools.asia"}) {
+            String delivery = origin + "/store/api/github/asset?account=sample&repo=sample%2Frepo&id=1&delivery=synthetic";
+            check(DownloadPolicy.storeCookieTarget(delivery), "asset delivery needs Cookie");
+            String apk = DownloadPolicy.fileName(delivery,
+                    "attachment; filename*=UTF-8''synthetic.apk", "application/vnd.android.package-archive");
+            equal("synthetic.apk", apk);
+            check(DownloadPolicy.isInstallable(apk, "application/vnd.android.package-archive"), "streamed APK remains installable");
+            check(!DownloadPolicy.isInstallable(apk, "application/json"), "rejected delivery JSON must not install");
+        }
         equal("release-manifest.json", DownloadPolicy.fileName(asset,
                 "attachment; filename*=UTF-8''release-manifest.json", "application/json"));
         equal("发布清单.json", DownloadPolicy.fileName(asset,

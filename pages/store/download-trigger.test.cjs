@@ -40,3 +40,30 @@ test('GitHub asset action dispatches the real anchor and identifies direct deliv
   assert.deepEqual(links, ["https://release-assets.githubusercontent.com/synthetic.apk"]);
   assert.deepEqual(messages, ['已提交下载请求（直连），请查看下载状态']);
 });
+
+test('binary delivery uses an exact scoped native URL and rejects broad same-origin fallback', async () => {
+  const origin = 'https://store.ltools.asia';
+  const original = '/store/api/github/asset?account=sample&repo=sample%2Frepo&id=1';
+  const delivery = origin + original + '&delivery=' + 'a'.repeat(16) + '.' + 'b'.repeat(60);
+  const links = [];
+  let responseUrl = delivery;
+  const scope = {
+    URL, identityEpoch: 0, assertIdentity() {},
+    location: { origin, href: origin + '/' },
+    protectedFetch: async () => ({ok:true,json:async()=>({url:responseUrl})}),
+    document: {createElement:()=>({click(){links.push({url:this.href,policy:this.referrerPolicy});},remove(){}}),body:{appendChild(){}}},
+  };
+  vm.runInNewContext(html.slice(start, html.indexOf('  async function downloadFile(',start)),scope);
+  await scope.triggerDownload(original);
+  assert.deepEqual(links,[{url:delivery,policy:'no-referrer'}]);
+  for (const invalid of [
+    origin+'/store/file?url=synthetic', delivery.replace('id=1','id=2'),
+    delivery.replace('sample%2Frepo','sample%2Fother'),delivery+'&redirect=https://evil.invalid',
+    delivery+'#leak','https://evil.invalid/synthetic.apk',
+    'https://user@release-assets.githubusercontent.com/synthetic.apk',
+  ]) {
+    responseUrl=invalid;
+    await assert.rejects(scope.triggerDownload(original), /下载地址无效/);
+    assert.equal(links.length,1);
+  }
+});
