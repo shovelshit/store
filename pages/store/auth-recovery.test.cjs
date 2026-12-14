@@ -3,8 +3,8 @@ const html=fs.readFileSync(__dirname+'/index.html','utf8');
 function section(start,end){return html.slice(html.indexOf(start),html.indexOf(end,html.indexOf(start)));}
 function fixture(origin='https://store.ltools.asia',stored='0'){
  const nodes={},navigation=[],storage=new Map([['store:reauth-at',stored]]);
- const scope={URL,URLSearchParams,Date,Response,location:{href:origin+(origin.includes('store.')?'/':'/store/'),origin,replace:x=>navigation.push(x)},sessionStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},state:{items:[1],ghAccounts:[1],ghRepos:[1],requestId:1,ghRequestId:1,ghDialogRequestId:1},closeViewer(){},closeGithubDialog(){},$:(key)=>nodes[key] ||= {},fetch:async()=>Response.json({code:'UNAUTHORIZED'},{status:401}),API_BASE:'/store/api',AbortSignal};
- vm.runInNewContext(section('  function directUrl(url) {','  function displayName')+section('  async function requestApi(', '  async function fetchList(')+section('  async function githubApi(', '  async function loadGithubAccounts(')+'\nthis.checkProtectedResponse=checkProtectedResponse;',scope);
+ const scope={GH_DEFAULT_USER:"synthetic-default",GH_CANDIDATES:[],crypto:require("node:crypto").webcrypto,clearTimeout,renderProxyHint(){},URL,URLSearchParams,Date,Response,location:{href:origin+(origin.includes('store.')?'/':'/store/'),origin,replace:x=>navigation.push(x)},sessionStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},state:{items:[1],ghAccounts:[1],ghRepos:[1],requestId:1,ghRequestId:1,ghDialogRequestId:1},closeViewer(){},closeGithubDialog(){},$:(key)=>nodes[key] ||= {classList:{remove(){}},value:'',innerHTML:''},fetch:async()=>Response.json({code:'UNAUTHORIZED'},{status:401}),API_BASE:'/store/api',AbortSignal};
+ vm.runInNewContext(section('  function directUrl(url) {','  function displayName')+section('  async function requestApi(', '  async function fetchList(')+section('  async function githubApi(', '  async function loadGithubAccounts(')+'\nidentity=\'admin\'; this.checkProtectedResponse=checkProtectedResponse;',scope);
  return {scope,nodes,navigation,storage};
 }
 for(const origin of ['https://store.ltools.asia','https://ltools.asia']) test('business URLs always protected on '+origin,()=>{
@@ -25,5 +25,5 @@ test('cooldown or failed callback offers manual login without redirect loop',asy
  }
 });
 test('GitHub upstream token 401 is an account error, not Store re-login',async()=>{
- const {scope,navigation}=fixture();scope.fetch=async()=>Response.json({error:'synthetic GitHub Token invalid'},{status:401});await assert.rejects(scope.githubApi('repos'));assert.equal(navigation.length,0);
+ const {scope,navigation}=fixture();scope.fetch=async url=>url==='/store/auth/session'?Response.json({ok:true,account:{userId:"admin",role:"admin"}}):Response.json({error:'synthetic GitHub Token invalid'},{status:401});await assert.rejects(scope.githubApi('repos'));assert.equal(navigation.length,0);
 });

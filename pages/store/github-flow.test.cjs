@@ -34,7 +34,7 @@ function harness() {
   };
   let proxyRefreshes = 0;
   let renders = 0;
-  const scope = {
+  const scope = { identityEpoch:0, authRecovering:false, staleIdentity:()=>false, assertIdentity(){}, verifyIdentity:async()=>{}, savePreferences(){},
     state, URLSearchParams, $: (selector) => elements[selector],
     localStorage: { setItem(key, value) { this[key] = value; } },
     refreshProxyState() { proxyRefreshes++; },

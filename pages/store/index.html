@@ -524,9 +524,9 @@
     query: '',
     counts: {},
     requestId: 0,
-    ghUser: localStorage.getItem('gh:user') || GH_DEFAULT_USER,
-    ghMode: localStorage.getItem('gh:mode') || 'auto',
-    ghCustom: localStorage.getItem('gh:custom') || '',
+    ghUser: GH_DEFAULT_USER,
+    ghMode: 'auto',
+    ghCustom: '',
     ghProxy: '',
     ghProxyOk: null,
     ghLoaded: false,
@@ -566,6 +566,112 @@
   }
 
   let authRecovering = false;
+  let identityEpoch = 0;
+  let identity = null;
+  let preferenceKey = null;
+  let sessionCheckId = 0;
+  let proxyCheckId = 0;
+  const SESSION_SIGNAL = 'store:session-change:v1';
+  // Unowned legacy values must never be adopted by the next login.
+  try { for (const key of ['gh:user', 'gh:mode', 'gh:custom']) localStorage.removeItem(key); } catch {}
+
+  function staleIdentity(epoch) { return epoch !== identityEpoch; }
+  function assertIdentity(epoch) {
+    if (staleIdentity(epoch) || authRecovering) throw new Error('会话已变化，请重试');
+  }
+  function trustedIdentity(data) {
+    const account = data?.account;
+    if (account?.role === 'admin' && account.userId === 'admin') return 'admin';
+    if (account?.role === 'user' && /^wx:[a-f0-9]{24}$/.test(account.userId)) return account.userId;
+    return null;
+  }
+  function syncPreferences() {
+    $('#ghUser').value = state.ghUser;
+    $('#ghProxyMode').value = state.ghMode;
+    $('#ghProxyCustom').value = state.ghCustom;
+    $('#ghCustomWrap').hidden = state.ghMode !== 'custom';
+    renderProxyHint();
+  }
+  function savePreferences() {
+    if (!preferenceKey || authRecovering) return;
+    // Custom proxies may contain credentials or private endpoints: memory only.
+    const mode = ['auto', 'direct', ...GH_CANDIDATES].includes(state.ghMode) ? state.ghMode : 'auto';
+    try { localStorage.setItem(preferenceKey, JSON.stringify({ user: state.ghUser, mode })); } catch {}
+  }
+  function signalSessionChange() {
+    try { localStorage.setItem(SESSION_SIGNAL, crypto.randomUUID()); } catch {}
+  }
+  function clearIdentity() {
+    identityEpoch++; proxyCheckId++;
+    identity = null; preferenceKey = null;
+    state.items = []; state.counts = {}; state.stack = []; state.query = '';
+    state.ghAccounts = []; state.ghRepos = []; state.ghReleaseCache = {}; state.booted = false;
+    state.requestId++; state.ghRequestId++; state.ghDialogRequestId++;
+    state.ghLoaded = false; state.ghPage = 0; state.ghDialogOpener = null;
+    state.ghUpstreamPrivateCount = 0; state.ghClassicRepoScopeMissing = false;
+    state.ghUser = GH_DEFAULT_USER; state.ghMode = 'auto'; state.ghCustom = '';
+    state.ghProxy = ''; state.ghProxyOk = null;
+    closeGithubDialog(); closeViewer();
+    for (const selector of ['#list', '#ghList', '#ghAccounts', '#ghDialogContent', '#summary', '#pager', '#crumb', '#tabs']) $(selector).innerHTML = '';
+    for (const selector of ['#ghStatus', '#ghTokenState', '#ghDialogTitle', '#viewerTitle', '#toast']) $(selector).textContent = '';
+    $('#toast').classList.remove('show'); clearTimeout($('#toast')._timer);
+    $('#ghToken').value = ''; $('#searchInput').value = '';
+    $('#ghMore').hidden = true; $('#ghMore').disabled = true;
+    $('#viewerDownload').onclick = null; $('#viewerImg').onerror = null;
+    $('#appPage').hidden = true; $('#authShell').hidden = false;
+    syncPreferences();
+  }
+  async function adoptIdentity(data, epoch) {
+    assertIdentity(epoch);
+    const next = trustedIdentity(data);
+    if (identity === next && state.booted) return;
+    clearIdentity();
+    const current = identityEpoch;
+    identity = next;
+    if (next && globalThis.crypto?.subtle) {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('store:preferences:v1:' + next));
+      assertIdentity(current);
+      preferenceKey = 'store:gh:v1:' + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+      try {
+        const saved = JSON.parse(localStorage.getItem(preferenceKey) || '{}');
+        if (typeof saved.user === 'string' && /^[a-z0-9-]{1,39}$/i.test(saved.user)) state.ghUser = saved.user;
+        if (['auto', 'direct', ...GH_CANDIDATES].includes(saved.mode)) state.ghMode = saved.mode;
+      } catch {}
+    }
+    syncPreferences();
+  }
+  // Validate before dispatch (especially writes) and after response. The API does
+  // not bind responses to an owner; discard responses on a detected cookie change.
+  async function verifyIdentity(epoch) {
+    assertIdentity(epoch);
+    try {
+      const response = await fetch('/store/auth/session', { cache: 'no-store', credentials: 'same-origin' });
+      assertIdentity(epoch);
+      if (response.status === 401) { recoverSession(); throw new Error('登录已失效'); }
+      if (!response.ok) { clearIdentity(); throw new Error('无法验证登录状态'); }
+      const data = await response.json();
+      assertIdentity(epoch);
+      if (trustedIdentity(data) !== identity) {
+        clearIdentity(); signalSessionChange(); checkSession();
+        throw new Error('会话已变化，请重试');
+      }
+    } catch (error) {
+      if (!staleIdentity(epoch)) clearIdentity();
+      throw error;
+    }
+  }
+
+  async function protectedFetch(url, options) {
+    const epoch = identityEpoch;
+    await verifyIdentity(epoch);
+    assertIdentity(epoch);
+    const response = await fetch(url, { ...options, credentials: 'same-origin' });
+    assertIdentity(epoch);
+    await checkProtectedResponse(response);
+    await verifyIdentity(epoch);
+    assertIdentity(epoch);
+    return response;
+  }
   function loginTarget() {
     const current = new URL(location.href);
     current.searchParams.delete('auth_error');
@@ -575,15 +681,8 @@
   function recoverSession() {
     if (authRecovering) return;
     authRecovering = true;
-    state.items = []; state.ghAccounts = []; state.ghRepos = []; state.ghReleaseCache = {}; state.booted = false;
-    state.requestId++; state.ghRequestId++; state.ghDialogRequestId++;
-    state.ghLoaded = false;
-    closeGithubDialog();
-    closeViewer();
-    $('#list').innerHTML = '';
-    $('#ghToken').value = '';
-    $('#authShell').hidden = false;
-    $('#appPage').hidden = true;
+    clearIdentity();
+    signalSessionChange();
     const start = loginTarget();
     $('#authStart').href = start;
     $('#authStatus').textContent = '登录已失效，请重新微信登录。';
@@ -598,8 +697,10 @@
   }
 
   async function checkProtectedResponse(response) {
+    const epoch = identityEpoch;
     if (response.status === 401) {
       const data = await response.clone().json().catch(() => ({}));
+      if (staleIdentity(epoch)) throw new Error('会话已变化，请重试');
       if (data.code === 'UNAUTHORIZED') { recoverSession(); throw new Error('登录已失效，请重新登录'); }
     }
     if (authRecovering) throw new Error('正在重新登录');
@@ -648,13 +749,16 @@
       body: JSON.stringify(params),
     };
     if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) options.signal = AbortSignal.timeout(10000);
-    const response = await checkProtectedResponse(await fetch(`${API_BASE}${pathname}`, { ...options, credentials: 'same-origin' }));
+    const epoch = identityEpoch;
+    const response = await protectedFetch(`${API_BASE}${pathname}`, options);
     if (!response.ok) {
       const error = new Error(`HTTP ${response.status}`);
       error.status = response.status;
       throw error;
     }
-    return response.json();
+    const body = await response.json();
+    assertIdentity(epoch);
+    return body;
   }
 
   async function fetchList(path) {
@@ -673,6 +777,7 @@
 
   // ===== 数据 =====
   async function loadPath(category, path, options = {}) {
+    const epoch = identityEpoch;
     const requestId = ++state.requestId;
     setMode('files');
     state.category = category;
@@ -689,6 +794,7 @@
       if (requestId !== state.requestId) return;
       state.items = raw;
       if (path === category.path) {
+        if (staleIdentity(epoch)) return;
         state.counts[category.path] = raw.filter((item) => !item.is_dir).length;
       }
       renderTabs();
@@ -703,10 +809,13 @@
   }
 
   async function preloadCounts() {
+    const epoch = identityEpoch;
     for (const category of CATEGORIES) {
+      if (staleIdentity(epoch)) return;
       if (state.counts[category.path] != null) continue;
       try {
         const raw = await fetchList(category.path);
+        if (staleIdentity(epoch)) return;
         state.counts[category.path] = raw.filter((item) => !item.is_dir).length;
         renderTabs();
       } catch (error) { /* 计数失败不影响主流程 */ }
@@ -804,6 +913,8 @@
   }
 
   async function refreshProxyState() {
+    const epoch = identityEpoch;
+    const check = ++proxyCheckId;
     if (state.ghMode === 'direct') {
       state.ghProxy = '';
       state.ghProxyOk = null;
@@ -816,7 +927,9 @@
       state.ghProxyOk = null;
       renderProxyHint();
       for (const candidate of GH_CANDIDATES) {
-        if (await probeProxy(candidate)) {
+        const ok = await probeProxy(candidate);
+        if (staleIdentity(epoch) || check !== proxyCheckId) return;
+        if (ok) {
           state.ghProxy = candidate;
           state.ghProxyOk = true;
           renderProxyHint();
@@ -839,19 +952,26 @@
     }
     state.ghProxyOk = null;
     renderProxyHint();
-    state.ghProxyOk = await probeProxy(prefix);
+    const ok = await probeProxy(prefix);
+    if (staleIdentity(epoch) || check !== proxyCheckId) return;
+    state.ghProxyOk = ok;
     renderProxyHint();
   }
 
   async function githubApi(path, options) {
-    const response = await checkProtectedResponse(await fetch(`/store/api/github/${path}`, { ...options, credentials: 'same-origin' }));
+    if (!identity) throw new Error('无法确认账号身份，请重新登录后使用 GitHub 配置');
+    const epoch = identityEpoch;
+    const response = await protectedFetch(`/store/api/github/${path}`, options);
     const body = await response.json().catch(() => ({}));
+    assertIdentity(epoch);
     if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
     return body;
   }
 
   async function loadGithubAccounts() {
+    const epoch = identityEpoch;
     const data = await githubApi('accounts');
+    assertIdentity(epoch);
     state.ghAccounts = data.accounts || [];
     $('#ghAccounts').innerHTML = '<option value="">选择账号</option>' + state.ghAccounts.map((entry) =>
       `<option value="${escapeHtml(entry.login)}">${escapeHtml(entry.login)}${entry.hasToken ? ' · Token 已保存' : ''}</option>`
@@ -1125,11 +1245,9 @@
   }
 
   async function triggerDownload(url) {
-    const target = new URL(url, location.href);
-    if (target.origin === location.origin) {
-      const response = await checkProtectedResponse(await fetch('/store/auth/session', { cache: 'no-store', credentials: 'same-origin' }));
-      if (!response.ok) throw new Error('无法验证登录状态，请重试');
-    }
+    const epoch = identityEpoch;
+    await verifyIdentity(epoch);
+    assertIdentity(epoch);
     const link = document.createElement('a');
     link.href = url;
     link.rel = 'noopener';
@@ -1140,6 +1258,7 @@
   }
 
   async function downloadFile(path, button) {
+    const epoch = identityEpoch;
     if (button) {
       button.dataset.label = button.innerHTML;
       button.innerHTML = '<span class="spinner"></span>';
@@ -1147,11 +1266,13 @@
     }
     try {
       await triggerDownload(await resolveUrl(path));
+      if (staleIdentity(epoch)) return;
       toast('已提交下载请求，请在下载管理中查看状态');
     } catch (error) {
+      if (staleIdentity(epoch)) return;
       toast(`下载失败：${error.message}`);
     } finally {
-      if (button) {
+      if (button && !staleIdentity(epoch)) {
         button.disabled = false;
         if (button.dataset.label) button.innerHTML = button.dataset.label;
       }
@@ -1159,6 +1280,7 @@
   }
 
   async function openViewer(path, button) {
+    const epoch = identityEpoch;
     const viewer = $('#viewer');
     const image = $('#viewerImg');
     const title = $('#viewerTitle');
@@ -1167,20 +1289,25 @@
     image.removeAttribute('src');
     try {
       const url = await resolveUrl(path);
+      assertIdentity(epoch);
       image.src = url;
       image.dataset.url = url;
-      $('#viewerDownload').onclick = () => { triggerDownload(url).catch(error => toast(error.message)); };
-      image.onerror = () => { fetch('/store/auth/session', { cache: 'no-store', credentials: 'same-origin' }).then(checkProtectedResponse).catch(() => {}); };
+      $('#viewerDownload').onclick = () => {
+        if (staleIdentity(epoch)) return;
+        triggerDownload(url).catch(error => { if (!staleIdentity(epoch)) toast(error.message); });
+      };
+      image.onerror = () => { if (!staleIdentity(epoch)) verifyIdentity(epoch).catch(() => {}); };
       if (button) {
         button.dataset.label = button.innerHTML;
         button.innerHTML = '<span class="spinner" style="border-color:rgba(15,23,42,.2);border-top-color:#0f172a"></span>';
         button.disabled = true;
       }
     } catch (error) {
+      if (staleIdentity(epoch)) return;
       toast(`预览失败：${error.message}`);
       closeViewer();
     } finally {
-      if (button) {
+      if (button && !staleIdentity(epoch)) {
         button.disabled = false;
         if (button.dataset.label) button.innerHTML = button.dataset.label;
       }
@@ -1197,13 +1324,16 @@
 
   // ===== 事件 =====
   document.addEventListener('click', async (event) => {
+    const epoch = identityEpoch;
+    if (authRecovering || !state.booted) return;
     const target = event.target;
 
     const githubTab = target.closest('[data-mode="github"]');
     if (githubTab) {
       setMode('github');
       if (!state.ghLoaded) {
-        try { await loadGithubAccounts(); } catch (error) { $('#ghStatus').textContent = `加载账号失败：${error.message}`; }
+        try { await loadGithubAccounts(); } catch (error) { if (!staleIdentity(epoch)) $('#ghStatus').textContent = `加载账号失败：${error.message}`; }
+        if (staleIdentity(epoch)) return;
         await loadGithub();
       }
       return;
@@ -1224,8 +1354,9 @@
       const finalUrl = original.startsWith('/store/api/github/asset?') ? original : deliveryUrl(original);
       try {
         await triggerDownload(finalUrl);
+        if (staleIdentity(epoch)) return;
         toast(finalUrl === original ? '已提交下载请求（直连），请查看下载状态' : '已提交下载请求（加速），请查看下载状态');
-      } catch (error) { toast(error.message); }
+      } catch (error) { if (!staleIdentity(epoch)) toast(error.message); }
       return;
     }
 
@@ -1304,6 +1435,8 @@
   // ===== 登录门禁 =====
   // 会话由服务端滑动续期：只要一年内打开过一次就不需要重新登录
   async function checkSession() {
+    const check = ++sessionCheckId;
+    const epoch = identityEpoch;
     const current = new URL(location.href);
     const authError = current.searchParams.get('auth_error');
     current.searchParams.delete('auth_error');
@@ -1312,12 +1445,22 @@
     });
     try {
       const response = await fetch('/store/auth/session', { cache: 'no-store' });
-      if (response.ok) { if (!authRecovering) showApp(); return; }
+      if (check !== sessionCheckId || staleIdentity(epoch)) return;
+      if (response.ok) {
+        const data = await response.json();
+        if (check !== sessionCheckId || staleIdentity(epoch)) return;
+        authRecovering = false;
+        await adoptIdentity(data, epoch);
+        if (check === sessionCheckId && !authRecovering) showApp();
+        return;
+      }
       if (response.status === 401 && authError === null) {
         recoverSession();
         return;
       }
     } catch { /* Allow a manual retry when the session check fails. */ }
+    if (check !== sessionCheckId) return;
+    clearIdentity();
     const errors = new Map([
       ['state', '登录请求已失效，请重新登录。'],
       ['ticket', '登录凭证已失效，请重新登录。'],
@@ -1349,7 +1492,7 @@
     $('#ghUser').value = login;
     state.ghUser = login;
     $('#ghTokenState').textContent = state.ghAccounts.find((entry) => entry.login === login)?.hasToken ? 'Token 已保存' : '未配置 Token';
-    localStorage.setItem('gh:user', login);
+    savePreferences();
     await loadGithub();
   });
   $('#ghRefresh').addEventListener('click', () => loadGithub());
@@ -1361,14 +1504,14 @@
   $('#ghProxyMode').addEventListener('change', () => {
     state.ghMode = $('#ghProxyMode').value;
     $('#ghCustomWrap').hidden = state.ghMode !== 'custom';
-    localStorage.setItem('gh:mode', state.ghMode);
+    savePreferences();
     state.ghProxyOk = null;
     refreshProxyState();
   });
 
   $('#ghProxyCustom').addEventListener('change', () => {
     state.ghCustom = $('#ghProxyCustom').value.trim();
-    localStorage.setItem('gh:custom', state.ghCustom);
+    savePreferences();
     if (state.ghMode === 'custom') {
       state.ghProxyOk = null;
       refreshProxyState();
@@ -1376,15 +1519,15 @@
   });
 
   $('#ghSave').addEventListener('click', async () => {
+    const epoch = identityEpoch;
+    if (authRecovering || !state.booted) return;
     const user = $('#ghUser').value.trim();
     if (!user) { toast('请填写 GitHub 账号'); return; }
     closeGithubDialog();
     state.ghUser = user;
     state.ghMode = $('#ghProxyMode').value;
     state.ghCustom = $('#ghProxyCustom').value.trim();
-    localStorage.setItem('gh:user', state.ghUser);
-    localStorage.setItem('gh:mode', state.ghMode);
-    localStorage.setItem('gh:custom', state.ghCustom);
+    savePreferences();
     state.ghProxyOk = null;
     state.ghRequestId += 1;
     state.ghPage = 0;
@@ -1399,14 +1542,18 @@
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ login: state.ghUser, token: $('#ghToken').value.trim() })
       });
+      assertIdentity(epoch);
       $('#ghToken').value = '';
       await loadGithubAccounts();
+      assertIdentity(epoch);
       state.ghLoaded = false;
       await loadGithub();
-    } catch (error) { $('#ghStatus').textContent = `保存失败：${error.message}`; }
+    } catch (error) { if (!staleIdentity(epoch)) $('#ghStatus').textContent = `保存失败：${error.message}`; }
   });
 
   $('#ghDelete').addEventListener('click', async () => {
+    const epoch = identityEpoch;
+    if (authRecovering || !state.booted) return;
     const login = $('#ghUser').value.trim();
     if (!login) return;
     closeGithubDialog();
@@ -1422,12 +1569,29 @@
       await githubApi('accounts', {
         method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ login })
       });
+      assertIdentity(epoch);
       $('#ghToken').value = '';
       await loadGithubAccounts();
+      assertIdentity(epoch);
       $('#ghStatus').textContent = `${login} 的账号配置已删除`;
-    } catch (error) { $('#ghStatus').textContent = `删除失败：${error.message}`; }
+    } catch (error) { if (!staleIdentity(epoch)) $('#ghStatus').textContent = `删除失败：${error.message}`; }
   });
 
+  function revalidateSession() {
+    clearIdentity();
+    authRecovering = false;
+    checkSession();
+  }
+  window.addEventListener('storage', event => {
+    if (event.key === SESSION_SIGNAL || event.key === null) revalidateSession();
+  });
+  window.addEventListener('focus', revalidateSession);
+  window.addEventListener('pageshow', event => { if (event.persisted) revalidateSession(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearIdentity();
+    else revalidateSession();
+  });
+  signalSessionChange();
   renderTabs();
   checkSession();
 </script>

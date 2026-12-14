@@ -45,14 +45,14 @@ function fixture() {
     '#ghAccounts': { addEventListener(_type, handler) { this.change = handler; } }
   };
   const state = {
-    ghUser: 'alice', ghRequestId: 1, ghDialogRequestId: 0,
+    booted: true, ghUser: 'alice', ghRequestId: 1, ghDialogRequestId: 0,
     ghRepos: [
       { fullName: 'alice/app', private: true, description: 'Application', updatedAt: '2026-11-12' },
       { fullName: 'alice/other', private: false, description: 'Other', updatedAt: '2026-11-11' }
     ], ghReleaseCache: {}, ghAccounts: [], ghLoaded: true, ghProxy: 'https://proxy.example/', ghProxyOk: true
   };
   const document = { addEventListener(type, handler) { this[type] = handler; } };
-  const scope = {
+  const scope = { identityEpoch:0, authRecovering:false, staleIdentity:()=>false, assertIdentity(){}, verifyIdentity:async()=>{}, savePreferences(){},
     state, URLSearchParams, document, $: (selector) => elements[selector],
     escapeHtml: (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]),
     formatDate: (value) => value || '', formatSize: (value) => `${value} B`,
