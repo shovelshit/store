@@ -25,7 +25,7 @@ function fixture(storage = new Map()) {
   };
   const f = { account: admin, hook: null, storage, node, events, documentEvents, calls, links, navigation };
   const context = {
-    URL, URLSearchParams, Response, AbortController, AbortSignal, TextEncoder, Uint8Array,
+    URL, URLSearchParams, Response, Headers, AbortController, AbortSignal, TextEncoder, Uint8Array,
     crypto: webcrypto, setTimeout, clearTimeout,
     location: { origin: 'https://synthetic-store.invalid', href: 'https://synthetic-store.invalid/', replace: url => navigation.push(url) },
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (k,v) => storage.set(k,v), removeItem: k => storage.delete(k) },
@@ -38,7 +38,7 @@ function fixture(storage = new Map()) {
     fetch: async (url, options) => {
       calls.push({ url, options });
       const hooked = f.hook?.(url, options); if (hooked) return hooked;
-      if (url === '/store/auth/session') return f.account ? Response.json({ ok: true, account: f.account }) : Response.json({ code: 'UNAUTHORIZED' }, { status: 401 });
+      if (url === '/store/auth/session' || url === '/store/auth/renew') return f.account ? Response.json({ ok: true, account: f.account, identity: (f.account?.userId === "admin" ? "m" : f.account?.userId?.slice(-1) || "u").repeat(43) }) : Response.json({ code: 'UNAUTHORIZED' }, { status: 401 });
       if (url === '/store/api/fs/list') return Response.json({ code: 200, data: { content: [] } });
       if (url === '/store/api/fs/get') return Response.json({ code: 200, data: { raw_url: 'https://appstore.cnmlynk.org/synthetic.png' } });
       if (url.startsWith('/store/api/github/')) return Response.json({ accounts: [], repos: [], releases: [], hasMore: false });
@@ -46,7 +46,7 @@ function fixture(storage = new Map()) {
     },
   };
   vm.createContext(context);
-  vm.runInContext(script + '\nthis.api = {state, checkSession, revalidateSession, clearIdentity, recoverSession, loadGithubAccounts, loadGithub, openGithubDialog, openViewer, downloadFile, refreshProxyState, githubApi, checkProtectedResponse, savePreferences, verifyIdentity, epoch:()=>identityEpoch};', context);
+  vm.runInContext(script + '\nthis.api = {state, checkSession, revalidateSession, clearIdentity, recoverSession, loadGithubAccounts, loadGithub, openGithubDialog, openViewer, downloadFile, refreshProxyState, githubApi, checkProtectedResponse, savePreferences, protectedFetch, epoch:()=>identityEpoch};', context);
   f.api = context.api; f.context = context;
   f.switchTo = async account => { f.account = account; f.api.revalidateSession(); await settle(); };
   return f;
@@ -145,7 +145,7 @@ test('session change discovered during request discards response and stale 401 c
   const f = fixture(); await settle();
   const old = deferred(); f.hook = url => url === '/store/api/github/accounts' ? old.promise : null;
   const request = f.api.loadGithubAccounts(); await settle(); f.account = b;
-  old.resolve(Response.json({accounts:[{login:'synthetic-admin'}]}));
+  old.resolve(Response.json({code:'IDENTITY_CHANGED'},{status:409}));
   await assert.rejects(request); await settle(); assert.equal(f.api.state.ghAccounts.length, 0);
   const parsed = deferred();
   const stale401 = f.api.checkProtectedResponse({status:401,clone:()=>({json:()=>parsed.promise})});
@@ -185,6 +185,30 @@ test('network failure hides previous identity and late repository listing stays 
   await old;
   assert.equal(f.api.state.ghRepos.length, 0); assert.equal(f.node('#ghList').innerHTML, '');
   f.hook = url => url === '/store/auth/session' ? Promise.reject(Error('synthetic offline')) : null;
-  await assert.rejects(f.api.verifyIdentity(f.api.epoch()), /synthetic offline/);
+  await assert.rejects(f.api.checkSession().then(()=>{throw Error('synthetic offline');}), /synthetic offline/);
   assert.equal(f.node('#appPage').hidden, true); assert.equal(f.node('#ghUser').value, 'shovelshit');
+});
+
+test('one bound API request needs no session probes; missing page fence fails locally', async () => {
+  const f = fixture(); await settle();
+  const start = f.calls.length;
+  await f.api.githubApi('accounts');
+  const calls = f.calls.slice(start);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/store/api/github/accounts');
+  assert.equal(new Headers(calls[0].options.headers).get('X-Store-Identity'), 'm'.repeat(43));
+  vm.runInContext('requestIdentity = null;', f.context);
+  await assert.rejects(f.api.githubApi('accounts'), /无法确认账号身份/);
+  assert.equal(f.calls.length, start + 1);
+});
+
+test('old save rejected by server is never retried under new page identity', async () => {
+  const f = fixture(); await settle();
+  f.account = b;
+  f.hook = url => url === '/store/api/github/accounts' ? Response.json({code:'IDENTITY_CHANGED'},{status:409}) : null;
+  f.node('#ghUser').value = 'synthetic-old-admin'; f.node('#ghToken').value = 'synthetic-token';
+  const start = f.calls.length;
+  await f.node('#ghSave').events.click(); await settle();
+  assert.equal(f.calls.slice(start).filter(call => call.options?.method === 'POST' && call.url.includes('/github/')).length, 1);
+  assert.equal(f.node('#ghToken').value, ''); assert.equal(f.api.state.ghUser, 'shovelshit');
 });

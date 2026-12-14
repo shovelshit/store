@@ -569,6 +569,7 @@
   let identityEpoch = 0;
   let identity = null;
   let preferenceKey = null;
+  let requestIdentity = null;
   let sessionCheckId = 0;
   let proxyCheckId = 0;
   const SESSION_SIGNAL = 'store:session-change:v1';
@@ -603,7 +604,7 @@
   }
   function clearIdentity() {
     identityEpoch++; proxyCheckId++;
-    identity = null; preferenceKey = null;
+    identity = null; preferenceKey = null; requestIdentity = null;
     state.items = []; state.counts = {}; state.stack = []; state.query = '';
     state.ghAccounts = []; state.ghRepos = []; state.ghReleaseCache = {}; state.booted = false;
     state.requestId++; state.ghRequestId++; state.ghDialogRequestId++;
@@ -628,6 +629,7 @@
     clearIdentity();
     const current = identityEpoch;
     identity = next;
+    requestIdentity = next && /^[A-Za-z0-9_-]{43}$/.test(data.identity || '') ? data.identity : null;
     if (next && globalThis.crypto?.subtle) {
       const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('store:preferences:v1:' + next));
       assertIdentity(current);
@@ -640,35 +642,25 @@
     }
     syncPreferences();
   }
-  // Validate before dispatch (especially writes) and after response. The API does
-  // not bind responses to an owner; discard responses on a detected cookie change.
-  async function verifyIdentity(epoch) {
+  // The server compares this page's fence to its authenticated principal in
+  // the very same request. Never retry an old operation after identity changes.
+  async function protectedFetch(url, options = {}) {
+    const epoch = identityEpoch;
     assertIdentity(epoch);
-    try {
-      const response = await fetch('/store/auth/session', { cache: 'no-store', credentials: 'same-origin' });
+    if (!requestIdentity) throw new Error('无法确认账号身份，请重新登录');
+    const headers = new Headers(options.headers);
+    headers.set('X-Store-Identity', requestIdentity);
+    const response = await fetch(url, { ...options, headers, credentials: 'same-origin' });
+    assertIdentity(epoch);
+    if (response.status === 409) {
+      const data = await response.clone().json().catch(() => ({}));
       assertIdentity(epoch);
-      if (response.status === 401) { recoverSession(); throw new Error('登录已失效'); }
-      if (!response.ok) { clearIdentity(); throw new Error('无法验证登录状态'); }
-      const data = await response.json();
-      assertIdentity(epoch);
-      if (trustedIdentity(data) !== identity) {
+      if (data.code === 'IDENTITY_CHANGED') {
         clearIdentity(); signalSessionChange(); checkSession();
         throw new Error('会话已变化，请重试');
       }
-    } catch (error) {
-      if (!staleIdentity(epoch)) clearIdentity();
-      throw error;
     }
-  }
-
-  async function protectedFetch(url, options) {
-    const epoch = identityEpoch;
-    await verifyIdentity(epoch);
-    assertIdentity(epoch);
-    const response = await fetch(url, { ...options, credentials: 'same-origin' });
-    assertIdentity(epoch);
     await checkProtectedResponse(response);
-    await verifyIdentity(epoch);
     assertIdentity(epoch);
     return response;
   }
@@ -959,7 +951,7 @@
   }
 
   async function githubApi(path, options) {
-    if (!identity) throw new Error('无法确认账号身份，请重新登录后使用 GitHub 配置');
+    if (!identity || !requestIdentity) throw new Error('无法确认账号身份，请重新登录后使用 GitHub 配置');
     const epoch = identityEpoch;
     const response = await protectedFetch(`/store/api/github/${path}`, options);
     const body = await response.json().catch(() => ({}));
@@ -1246,7 +1238,21 @@
 
   async function triggerDownload(url) {
     const epoch = identityEpoch;
-    await verifyIdentity(epoch);
+    assertIdentity(epoch);
+    const target = new URL(url, location.href);
+    if (target.origin === location.origin && target.pathname === '/store/api/github/asset') {
+      const response = await protectedFetch(url, { headers: { Accept: 'application/json' } });
+      if (!response.ok) throw new Error('无法获取下载地址，请重试');
+      const data = await response.json();
+      assertIdentity(epoch);
+      const delivery = new URL(data.url);
+      if (delivery.protocol !== 'https:' || delivery.hostname !== 'release-assets.githubusercontent.com' || delivery.username || delivery.password) throw new Error('下载地址无效');
+      url = delivery.href;
+    }
+    if (target.origin === location.origin && target.pathname === '/store/file') {
+      const response = await protectedFetch('/store/auth/renew', { method: 'POST' });
+      if (!response.ok) throw new Error('无法验证登录状态，请重试');
+    }
     assertIdentity(epoch);
     const link = document.createElement('a');
     link.href = url;
@@ -1296,7 +1302,7 @@
         if (staleIdentity(epoch)) return;
         triggerDownload(url).catch(error => { if (!staleIdentity(epoch)) toast(error.message); });
       };
-      image.onerror = () => { if (!staleIdentity(epoch)) verifyIdentity(epoch).catch(() => {}); };
+      image.onerror = () => { if (!staleIdentity(epoch)) revalidateSession(); };
       if (button) {
         button.dataset.label = button.innerHTML;
         button.innerHTML = '<span class="spinner" style="border-color:rgba(15,23,42,.2);border-top-color:#0f172a"></span>';
