@@ -48,7 +48,12 @@ function fixture(storage = new Map()) {
   vm.createContext(context);
   vm.runInContext(script + '\nthis.api = {state, checkSession, revalidateSession, clearIdentity, recoverSession, loadGithubAccounts, loadGithub, openGithubDialog, openViewer, downloadFile, refreshProxyState, githubApi, checkProtectedResponse, savePreferences, protectedFetch, epoch:()=>identityEpoch};', context);
   f.api = context.api; f.context = context;
-  f.switchTo = async account => { f.account = account; await f.api.revalidateSession(); await settle(); };
+  f.switchTo = async account => {
+    f.account = account;
+    f.events.storage({key: 'store:session-change:v1'});
+    await f.api.checkSession();
+    await settle();
+  };
   return f;
 }
 
