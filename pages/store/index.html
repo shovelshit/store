@@ -571,6 +571,7 @@
   let preferenceKey = null;
   let requestIdentity = null;
   let sessionCheckId = 0;
+  let sessionFlight = null;
   let proxyCheckId = 0;
   const SESSION_SIGNAL = 'store:session-change:v1';
   // Unowned legacy values must never be adopted by the next login.
@@ -625,11 +626,15 @@
   async function adoptIdentity(data, epoch) {
     assertIdentity(epoch);
     const next = trustedIdentity(data);
-    if (identity === next && state.booted) return;
+    const fence = data.identity;
+    if (identity === next && requestIdentity === fence && state.booted) return epoch;
+    const changed = identity !== null && (identity !== next || requestIdentity !== fence);
     clearIdentity();
     const current = identityEpoch;
+    if (sessionFlight) sessionFlight.epoch = current;
     identity = next;
-    requestIdentity = next && /^[A-Za-z0-9_-]{43}$/.test(data.identity || '') ? data.identity : null;
+    requestIdentity = fence;
+    if (changed) signalSessionChange();
     if (next && globalThis.crypto?.subtle) {
       const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('store:preferences:v1:' + next));
       assertIdentity(current);
@@ -641,6 +646,7 @@
       } catch {}
     }
     syncPreferences();
+    return current;
   }
   // The server compares this page's fence to its authenticated principal in
   // the very same request. Never retry an old operation after identity changes.
@@ -1446,44 +1452,62 @@
 
   // ===== 登录门禁 =====
   // 会话由服务端滑动续期：只要一年内打开过一次就不需要重新登录
-  async function checkSession() {
+  function checkSession() {
+    if (sessionFlight?.epoch === identityEpoch) return sessionFlight.promise;
     const check = ++sessionCheckId;
-    const epoch = identityEpoch;
-    const current = new URL(location.href);
-    const authError = current.searchParams.get('auth_error');
-    current.searchParams.delete('auth_error');
-    const start = '/store/auth/wechat/start?' + new URLSearchParams({
-      return_to: current.pathname + current.search + current.hash
+    const flight = { epoch: identityEpoch, promise: null };
+    sessionFlight = flight;
+    const valid = () => check === sessionCheckId && !staleIdentity(flight.epoch);
+    flight.promise = run().finally(() => {
+      if (sessionFlight === flight) sessionFlight = null;
     });
-    try {
-      const response = await fetch('/store/auth/session', { cache: 'no-store' });
-      if (check !== sessionCheckId || staleIdentity(epoch)) return;
-      if (response.ok) {
-        const data = await response.json();
-        if (check !== sessionCheckId || staleIdentity(epoch)) return;
-        authRecovering = false;
-        await adoptIdentity(data, epoch);
-        if (check === sessionCheckId && !authRecovering) showApp();
-        return;
-      }
-      if (response.status === 401 && authError === null) {
-        recoverSession();
-        return;
-      }
-    } catch { /* Allow a manual retry when the session check fails. */ }
-    if (check !== sessionCheckId) return;
-    clearIdentity();
-    const errors = new Map([
-      ['state', '登录请求已失效，请重新登录。'],
-      ['ticket', '登录凭证已失效，请重新登录。'],
-      ['blocked', '当前账号已被限制登录。'],
-      ['revoked', '登录请求已因账号状态变化失效，请重新登录。'],
-      ['unavailable', '微信登录暂时不可用，请稍后重试。']
-    ]);
-    $('#authStart').href = start;
-    $('#authStatus').textContent = errors.get(authError) || '请使用微信公众号登录应用商店。';
-    $('#authShell').hidden = false;
-    $('#appPage').hidden = true;
+    return flight.promise;
+
+    async function run() {
+      const current = new URL(location.href);
+      const authError = current.searchParams.get('auth_error');
+      current.searchParams.delete('auth_error');
+      const start = '/store/auth/wechat/start?' + new URLSearchParams({
+        return_to: current.pathname + current.search + current.hash
+      });
+      try {
+        const response = await fetch('/store/auth/session', {
+          cache: 'no-store', credentials: 'same-origin', signal: AbortSignal.timeout(10000)
+        });
+        if (!valid()) return;
+        if (response.ok) {
+          const data = await response.json();
+          if (!valid()) return;
+          if (!trustedIdentity(data) || !/^[A-Za-z0-9_-]{43}$/.test(data.identity || '')) throw new Error('Invalid session identity');
+          authRecovering = false;
+          const unchanged = state.booted && identity === trustedIdentity(data) && requestIdentity === data.identity;
+          const adoptedEpoch = await adoptIdentity(data, flight.epoch);
+          if (valid() && !staleIdentity(adoptedEpoch) && !authRecovering && !unchanged) showApp();
+          return;
+        }
+        if (response.status === 401) {
+          if (authError === null) { recoverSession(); return; }
+          clearIdentity();
+          flight.epoch = identityEpoch;
+          signalSessionChange();
+        }
+      } catch { /* Allow a manual retry when the session check fails. */ }
+      if (!valid()) return;
+      // Transient verification failures are not proof of logout. Business requests
+      // still enforce the server identity fence and handle explicit 401/409.
+      if (state.booted && identity && requestIdentity) return;
+      const errors = new Map([
+        ['state', '登录请求已失效，请重新登录。'],
+        ['ticket', '登录凭证已失效，请重新登录。'],
+        ['blocked', '当前账号已被限制登录。'],
+        ['revoked', '登录请求已因账号状态变化失效，请重新登录。'],
+        ['unavailable', '微信登录暂时不可用，请稍后重试。']
+      ]);
+      $('#authStart').href = start;
+      $('#authStatus').textContent = errors.get(authError) || '请使用微信公众号登录应用商店。';
+      $('#authShell').hidden = false;
+      $('#appPage').hidden = true;
+    }
   }
 
   function showApp() {
@@ -1590,20 +1614,21 @@
   });
 
   function revalidateSession() {
-    clearIdentity();
-    authRecovering = false;
-    checkSession();
+    return checkSession();
   }
   window.addEventListener('storage', event => {
-    if (event.key === SESSION_SIGNAL || event.key === null) revalidateSession();
+    if (event.key === SESSION_SIGNAL || event.key === null) {
+      ++sessionCheckId;
+      clearIdentity();
+      authRecovering = false;
+      checkSession();
+    }
   });
   window.addEventListener('focus', revalidateSession);
   window.addEventListener('pageshow', event => { if (event.persisted) revalidateSession(); });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) clearIdentity();
-    else revalidateSession();
+    if (!document.hidden) revalidateSession();
   });
-  signalSessionChange();
   renderTabs();
   checkSession();
 </script>

@@ -83,7 +83,9 @@ test('admin to WeChat and A to B isolate preferences; same account restores safe
 test('missing or malformed identity uses safe defaults and refuses personal GitHub API', async () => {
   const f = fixture(); await settle();
   for (const account of [{}, {userId:a.userId,role:'admin'}, {userId:'raw-wechat-identifier',role:'user'}]) {
-    await f.switchTo(account);
+    f.account = account;
+    f.events.storage({key:'store:session-change:v1'}); await settle();
+    assert.equal(f.node('#appPage').hidden, true);
     assert.equal(f.api.state.ghUser, 'shovelshit');
     await assert.rejects(f.api.githubApi('accounts'), /无法确认账号身份/);
     const before = f.storage.size; f.api.savePreferences(); assert.equal(f.storage.size, before);
@@ -104,7 +106,7 @@ test('cross-tab signal synchronously clears sensitive UI and memory before verif
   await settle(); assert.equal(f.node('#appPage').hidden, false);
 });
 
-test('logout/401 and hidden-page fences discard late account data and proxy results', async () => {
+test('logout/401 and cross-tab fences discard late account data and proxy results', async () => {
   const f = fixture(); await settle();
   const pending = deferred(); f.hook = url => url === '/store/api/github/accounts' ? pending.promise : null;
   const old = f.api.loadGithubAccounts(); await settle();
@@ -115,7 +117,7 @@ test('logout/401 and hidden-page fences discard late account data and proxy resu
   const probe = deferred(); f.hook = url => url.startsWith('https://') ? probe.promise : null;
   f.api.state.ghMode = 'custom'; f.api.state.ghCustom = 'https://synthetic-proxy.invalid/';
   const oldProbe = f.api.refreshProxyState();
-  f.context.document.hidden = true; f.documentEvents.visibilitychange();
+  f.account = null; f.events.storage({key:'store:session-change:v1'});
   probe.resolve({ok:true}); await oldProbe;
   assert.equal(f.api.state.ghProxy, ''); assert.equal(f.api.state.ghProxyOk, null);
   assert.equal(f.node('#appPage').hidden, true);
@@ -156,6 +158,7 @@ test('session change discovered during request discards response and stale 401 c
 test('normal list, preview, download and account operations retain their behavior', async () => {
   const f = fixture(); await settle();
   f.hook = url => url === '/store/api/fs/list' ? Response.json({code:200,data:{content:[{name:'synthetic.apk',size:100,is_dir:false,modified:'2026-12-15'}]}}) : null;
+  f.api.clearIdentity();
   await f.api.checkSession();
   f.api.revalidateSession(); await settle();
   assert.match(f.node('#list').innerHTML, /synthetic/);
@@ -174,7 +177,7 @@ test('normal list, preview, download and account operations retain their behavio
   assert.equal(f.calls.some(call => /wx:|synthetic-not-real-token/.test(call.url)), false);
 });
 
-test('network failure hides previous identity and late repository listing stays discarded', async () => {
+test('network failure retains current identity and late repository listing stays discarded', async () => {
   const f = fixture(); await settle();
   const pending = deferred();
   f.hook = url => url.startsWith('/store/api/github/repos') ? pending.promise : null;
@@ -185,8 +188,101 @@ test('network failure hides previous identity and late repository listing stays 
   await old;
   assert.equal(f.api.state.ghRepos.length, 0); assert.equal(f.node('#ghList').innerHTML, '');
   f.hook = url => url === '/store/auth/session' ? Promise.reject(Error('synthetic offline')) : null;
-  await assert.rejects(f.api.checkSession().then(()=>{throw Error('synthetic offline');}), /synthetic offline/);
-  assert.equal(f.node('#appPage').hidden, true); assert.equal(f.node('#ghUser').value, 'shovelshit');
+  await f.api.checkSession();
+  assert.equal(f.node('#appPage').hidden, false); assert.equal(f.node('#ghUser').value, 'shovelshit');
+});
+
+test('focus, hidden/visible and bfcache checks are single-flight and preserve the same identity UI', async () => {
+  const f = fixture(); await settle();
+  assert.equal(f.storage.has('store:session-change:v1'), false);
+  const items = [{name:'synthetic-current.apk'}];
+  Object.assign(f.api.state, {items, query:'keep-search', page:4, ghCustom:'https://synthetic-private.invalid/', ghMode:'custom'});
+  f.node('#searchInput').value = 'keep-search'; f.node('#ghToken').value = 'synthetic-unsaved';
+  f.node('#list').innerHTML = 'keep-list'; f.node('#ghDialog').showModal();
+  const epoch = f.api.epoch(), before = f.calls.length, pending = deferred();
+  f.hook = url => url === '/store/auth/session' ? pending.promise : null;
+  f.context.document.hidden = true; f.documentEvents.visibilitychange();
+  assert.equal(f.calls.length, before);
+  const check = f.events.focus();
+  f.context.document.hidden = false; f.documentEvents.visibilitychange();
+  assert.equal(f.events.focus(), check);
+  f.events.pageshow({persisted:true});
+  assert.equal(f.calls.length, before + 1);
+  assert.equal(f.node('#appPage').hidden, false); assert.equal(f.node('#authShell').hidden, true);
+  pending.resolve(Response.json({account:admin,identity:'m'.repeat(43)})); await check;
+  assert.equal(f.api.epoch(), epoch); assert.equal(f.api.state.items, items);
+  assert.equal(f.api.state.query, 'keep-search'); assert.equal(f.api.state.page, 4);
+  assert.equal(f.api.state.ghCustom, 'https://synthetic-private.invalid/');
+  assert.equal(f.node('#searchInput').value, 'keep-search'); assert.equal(f.node('#ghToken').value, 'synthetic-unsaved');
+  assert.equal(f.node('#list').innerHTML, 'keep-list'); assert.equal(f.node('#ghDialog').open, true);
+  assert.equal(f.calls.length, before + 1); assert.equal(f.storage.has('store:session-change:v1'), false);
+});
+
+test('transient checks including timeout keep logged-in state and release the single flight', async () => {
+  const f = fixture(); await settle();
+  const epoch = f.api.epoch(); f.api.state.query = 'keep-search';
+  for (const reply of [() => Promise.reject(Error('offline')), () => Response.json({}, {status:503}),
+    () => new Response('bad json'), () => Response.json({account:admin}),
+    () => Response.json({account:{},identity:'m'.repeat(43)})]) {
+    f.hook = url => url === '/store/auth/session' ? reply() : null;
+    await f.events.focus();
+    assert.equal(f.node('#appPage').hidden, false); assert.equal(f.node('#authShell').hidden, true);
+    assert.equal(f.api.epoch(), epoch); assert.equal(f.api.state.query, 'keep-search');
+  }
+  const controller = new AbortController();
+  f.context.AbortSignal = {timeout(ms) { assert.equal(ms, 10000); return controller.signal; }};
+  f.hook = (url, options) => url === '/store/auth/session' ? new Promise((_, reject) => {
+    options.signal.addEventListener('abort', () => reject(Error('synthetic timeout')), {once:true});
+  }) : null;
+  const check = f.events.focus(); controller.abort(); await check;
+  assert.equal(f.node('#appPage').hidden, false); assert.equal(f.api.state.query, 'keep-search');
+  assert.equal(f.navigation.length, 0);
+  f.api.clearIdentity(); f.hook = url => url === '/store/auth/session' ? Promise.reject(Error('offline')) : null;
+  await f.api.checkSession();
+  assert.equal(f.node('#appPage').hidden, true); assert.match(f.node('#authStatus').textContent, /微信公众号登录/);
+});
+
+test('changed account or same-account fence rebuilds, while session 401 clears and respects cooldown', async () => {
+  const f = fixture(); await settle();
+  f.node('#ghToken').value = 'synthetic-old-token'; f.api.state.query = 'old-query';
+  f.hook = url => url === '/store/auth/session' ? Response.json({account:admin,identity:'n'.repeat(43)}) : null;
+  await f.events.focus(); await settle();
+  assert.equal(f.node('#ghToken').value, ''); assert.equal(f.api.state.query, '');
+  assert.equal(f.node('#appPage').hidden, false); assert.equal(f.storage.has('store:session-change:v1'), true);
+  await f.api.githubApi('accounts');
+  assert.equal(new Headers(f.calls.at(-1).options.headers).get('X-Store-Identity'), 'n'.repeat(43));
+  f.hook = null; await f.switchTo(b);
+  assert.equal(f.node('#appPage').hidden, false);
+  f.account = null; await f.events.focus();
+  assert.equal(f.node('#appPage').hidden, true); assert.match(f.node('#authStatus').textContent, /登录已失效/);
+  assert.equal(f.navigation.length, 0);
+  f.context.location.href += '?auth_error=revoked'; await f.api.checkSession();
+  assert.match(f.node('#authStatus').textContent, /账号状态变化/); assert.equal(f.navigation.length, 0);
+});
+
+test('storage logout supersedes in-flight checks and late success, JSON, failure or 401 cannot restore old UI', async () => {
+  for (const kind of ['success','json','failure','401','adoption']) {
+    const f = fixture(); await settle();
+    const pending = deferred();
+    f.hook = url => url === '/store/auth/session'
+      ? kind === 'json' ? {ok:true,json:()=>pending.promise}
+        : kind === 'adoption' ? Response.json({account:b,identity:'b'.repeat(43)}) : pending.promise
+      : null;
+    if (kind === 'adoption') f.context.crypto = {subtle:{digest:()=>pending.promise}};
+    const old = f.events.focus(); await settle();
+    f.node('#ghToken').value = 'synthetic-old'; f.account = null; f.hook = null;
+    f.events.storage({key:'store:session-change:v1'});
+    assert.equal(f.node('#ghToken').value, ''); assert.equal(f.node('#appPage').hidden, true);
+    await settle();
+    if (kind === 'failure') pending.resolve(Promise.reject(Error('late offline')));
+    else if (kind === 'json') pending.resolve({account:admin,identity:'m'.repeat(43)});
+    else if (kind === 'adoption') pending.resolve(new ArrayBuffer(32));
+    else pending.resolve(kind === '401' ? Response.json({code:'UNAUTHORIZED'},{status:401}) : Response.json({account:admin,identity:'m'.repeat(43)}));
+    await old; await settle();
+    assert.equal(f.node('#appPage').hidden, true); assert.equal(f.api.state.booted, false);
+    assert.equal(f.api.state.items.length, 0); assert.equal(f.navigation.length, 0);
+    assert.match(f.node('#authStatus').textContent, /登录已失效/);
+  }
 });
 
 test('one bound API request needs no session probes; missing page fence fails locally', async () => {
